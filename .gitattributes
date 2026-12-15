@@ -1,0 +1,6 @@
+# les scripts s'exécutent dans des conteneurs Linux : fins de ligne LF même sous Windows
+*.sh   text eol=lf
+*.py   text eol=lf
+*.yml  text eol=lf
+*.env  text eol=lf
+Dockerfile text eol=lf

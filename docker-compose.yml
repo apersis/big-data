@@ -1,0 +1,173 @@
+# Google Trends Big Data : HDFS + Spark + Kafka + Streamlit
+#
+#   docker compose up -d --build        1re fois : construction de l'image (~5 min) puis téléchargement (~6 Go)
+#   docker compose logs -f init         suivre le téléchargement et l'envoi dans HDFS
+#   docker compose down                 tout arrêter (ajouter -v pour effacer HDFS et les données téléchargées)
+#
+#   HDFS            http://localhost:9870
+#   Spark master    http://localhost:8080
+#   Spark UI        http://localhost:4040   (job lancé depuis jupyter ; 4041, 4042 pour les suivants)
+#   JupyterLab      http://localhost:8888   (sans token)
+#   Streamlit       http://localhost:8501
+#   Kafka           kafka:9092 depuis les conteneurs, localhost:9094 depuis le PC
+#
+# Réglages (variables d'environnement ou fichier .env) :
+#   SAMPLE_MB=200            init ne télécharge que les 200 premiers Mo du CSV (développement)
+#   SPARK_WORKER_CORES=4     SPARK_WORKER_MEMORY=5g
+#   TRENDS_GEOS=FR,US,...    pays suivis en temps réel
+
+x-spark: &spark
+  image: google-trends/pyspark:latest
+  build: ./docker
+  pull_policy: build
+  environment: &spark-env
+    HDFS_URI: hdfs://namenode:9000
+    HDFS_WEB: http://namenode:9870
+    KAFKA_BOOTSTRAP: kafka:9092
+    DATALAKE: hdfs://namenode:9000/datalake
+  volumes:
+    - ./:/home/jovyan/work # le dépôt entier, même chemin dans tous les conteneurs
+
+services:
+  # ------------------------------------------------------------------ stockage distribué
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    hostname: namenode
+    restart: unless-stopped
+    ports:
+      - "9870:9870"
+      - "9000:9000"
+    volumes:
+      - hdfs_namenode:/hadoop/dfs/name
+    environment:
+      CLUSTER_NAME: google-trends
+    env_file: ./hadoop.env
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    hostname: datanode # WebHDFS redirige les écritures vers ce nom
+    restart: unless-stopped
+    ports:
+      - "9864:9864"
+    volumes:
+      - hdfs_datanode:/hadoop/dfs/data
+    environment:
+      SERVICE_PRECONDITION: "namenode:9870"
+    env_file: ./hadoop.env
+
+  # ------------------------------------------------------------------ ingestion batch (one-shot)
+  # Télécharge le dataset dans le volume raw_data puis le copie tel quel dans HDFS /datalake/raw.
+  # Idempotent : relancer « docker compose up init » ne retélécharge pas ce qui est déjà là.
+  init:
+    <<: *spark
+    depends_on: [namenode, datanode]
+    restart: "no"
+    environment:
+      <<: *spark-env
+      SAMPLE_MB: ${SAMPLE_MB:-0}
+      DOWNLOAD_ARCHIVE: ${DOWNLOAD_ARCHIVE:-1}
+    volumes:
+      - ./:/home/jovyan/work
+      - raw_data:/data/raw
+    command: ["bash", "/home/jovyan/work/ingestion/init.sh"]
+
+  # ------------------------------------------------------------------ traitement
+  spark-master:
+    <<: *spark
+    hostname: spark-master
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    command: ["/usr/local/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+
+  spark-worker:
+    <<: *spark
+    hostname: spark-worker
+    depends_on: [spark-master]
+    command:
+      - /usr/local/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - spark://spark-master:7077
+      - --cores
+      - "${SPARK_WORKER_CORES:-4}"
+      - --memory
+      - "${SPARK_WORKER_MEMORY:-5g}"
+      - --work-dir
+      - /tmp/spark-work
+
+  # Driver des jobs batch (spark-submit) et notebooks d'exploration
+  jupyter:
+    <<: *spark
+    hostname: jupyter
+    depends_on: [spark-master, kafka]
+    ports:
+      - "8888:8888"
+      - "4040-4042:4040-4042"
+    command: ["start-notebook.sh", "--IdentityProvider.token=", "--ServerApp.disable_check_xsrf=True"]
+
+  # ------------------------------------------------------------------ temps réel
+  kafka:
+    image: apache/kafka:3.9.1
+    hostname: kafka
+    ports:
+      - "9094:9094"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_RETENTION_BYTES: 1073741824
+
+  # Interroge le flux RSS « Trending Now » de Google et publie chaque tendance dans le topic trends_live
+  producer:
+    <<: *spark
+    depends_on: [kafka]
+    restart: unless-stopped
+    environment:
+      <<: *spark-env
+      TRENDS_GEOS: ${TRENDS_GEOS:-FR,US,GB,DE,ES,IT,BR,IN,JP,CA}
+      POLL_SECONDS: ${POLL_SECONDS:-300}
+    command: ["python", "-u", "/home/jovyan/work/streaming/producer_trends_rss.py"]
+
+  # Spark Structured Streaming : trends_live (Kafka) -> /datalake/stream/trends_live (Parquet, HDFS)
+  # 1 cœur et 1 Go seulement, pour laisser le reste du worker aux jobs batch.
+  stream-job:
+    <<: *spark
+    depends_on: [spark-master, spark-worker, kafka, namenode]
+    restart: on-failure
+    command:
+      - spark-submit
+      - --master
+      - spark://spark-master:7077
+      - --conf
+      - spark.cores.max=1
+      - --executor-memory
+      - 1g
+      - /home/jovyan/work/streaming/stream_to_hdfs.py
+
+  # ------------------------------------------------------------------ restitution
+  dashboard:
+    <<: *spark
+    depends_on: [namenode]
+    ports:
+      - "8501:8501"
+    command:
+      - streamlit
+      - run
+      - /home/jovyan/work/dashboard/app.py
+      - --server.port=8501
+      - --server.address=0.0.0.0
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+
+volumes:
+  hdfs_namenode:
+  hdfs_datanode:
+  raw_data:

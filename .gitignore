@@ -1,0 +1,10 @@
+# données : elles vivent dans les volumes Docker et HDFS, jamais dans git
+data/
+*.csv
+*.zip
+*.parquet
+.ipynb_checkpoints/
+__pycache__/
+notebooks/_scratch/
+.env
+*.pdf
