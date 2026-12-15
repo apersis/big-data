@@ -6,15 +6,16 @@ Ce que fait le job :
   - normalisation de la tendance (minuscules, sans guillemets autour) pour comparer archive et live
   - country = pays de la location (RU-MOS -> RU, 602 -> US), is_subregion pour ne pas compter deux fois
   - jointure avec la table des locations (noms lisibles)
-  - dédoublonnage sur (trends, location, episode_id)
-  - écriture Parquet partitionnée par year / month
+  - lignes illisibles et lignes sans clé comptées puis écartées, dédoublonnage sur (trends, location, episode_id)
+  - écriture Parquet partitionnée par year / month, triée par pays et date
+  - rapport qualité et couverture par mois dans /datalake/quality
 
-Lancement (depuis la racine du dépôt) :
-    docker compose exec jupyter spark-submit --master spark://spark-master:7077 \
-        --conf spark.cores.max=3 --executor-memory 3g work/spark_jobs/clean_trends.py
+Lancement (ressources par défaut dans conf/spark-defaults.conf) :
+    docker compose exec jupyter spark-submit work/spark_jobs/clean_trends.py
 """
 import os
 import sys
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -62,24 +63,45 @@ def pays_de(location):
             .otherwise(F.split(location, "-").getItem(0)))
 
 
-def main():
-    spark = dl.session("clean_trends")
-    spark.conf.set("spark.sql.shuffle.partitions", "64")
-
-    brut = (spark.read
+def lire_brut(spark):
+    """CSV brut + colonne _corrupt_record : les lignes illisibles sont gardées pour être comptées."""
+    schema = T.StructType(SCHEMA_BRUT.fields + [T.StructField("_corrupt_record", T.StringType())])
+    return (spark.read
             .option("header", True)
             .option("enforceSchema", False)   # échoue si l'en-tête ne correspond plus au schéma
             .option("quote", '"')
             .option("escape", '"')            # guillemets doublés : """67"""
             .option("mode", "PERMISSIVE")
-            .schema(SCHEMA_BRUT)
+            .option("columnNameOfCorruptRecord", "_corrupt_record")
+            .schema(schema)
             .csv(dl.RAW_TRENDS))
+
+
+def stats_brut(brut):
+    """Un seul passage sur le CSV : lignes lues, illisibles, sans clé."""
+    ligne = brut.agg(
+        F.count("*").alias("raw_rows"),
+        F.sum(F.col("_corrupt_record").isNotNull().cast("int")).alias("corrupt_rows"),
+        F.sum((F.col("_corrupt_record").isNull()
+               & (F.col("trends").isNull() | F.col("location").isNull())).cast("int")).alias("missing_key_rows"),
+    ).first()
+    return {k: int(v or 0) for k, v in ligne.asDict().items()}
+
+
+def main():
+    spark = dl.session("clean_trends")
+    spark.conf.set("spark.sql.shuffle.partitions", "64")
+
+    brut = lire_brut(spark)
+    stats = stats_brut(brut)
+    print(f"CSV lu : {stats}", flush=True)
 
     locations = (spark.read.option("header", True).csv(dl.RAW_LOCATIONS)
                  .select(F.col("tag").alias("code"), F.col("location").alias("nom")))
     pays = locations.filter(F.col("code").rlike("^[A-Z]{2}$"))
 
     propre = (brut
+              .filter(F.col("_corrupt_record").isNull())
               .filter(F.col("trends").isNotNull() & F.col("location").isNotNull())
               .dropDuplicates(["trends", "location", "episode_id"])
               .withColumn("trend", normaliser_tendance(F.col("trends")))
@@ -103,16 +125,62 @@ def main():
                   "year", "month",
               ))
 
+    # Un fichier par mois (plafonné à 2 M lignes), trié par pays puis date : meilleure compression
+    # et les filtres sur country / start_ts sautent des blocs entiers grâce aux statistiques Parquet.
     (propre.repartition("year", "month")
-     .write.mode("overwrite").partitionBy("year", "month").parquet(dl.CLEAN_TRENDS))
+     .sortWithinPartitions("country", "start_ts")
+     .write.mode("overwrite")
+     .option("maxRecordsPerFile", 2_000_000)
+     .partitionBy("year", "month")
+     .parquet(dl.CLEAN_TRENDS))
     locations.write.mode("overwrite").parquet(dl.CLEAN_LOCATIONS)
 
-    relu = spark.read.parquet(dl.CLEAN_TRENDS)
-    print(f"lignes écrites : {relu.count():,}")
-    print(f"sans start_ts  : {relu.filter(F.col('start_ts').isNull()).count():,}")
-    print(f"pays inconnus  : {relu.filter(F.col('country_name').isNull()).count():,}")
-    relu.groupBy("year", "month").count().orderBy("year", "month").show(40)
+    rapport_qualite(spark, stats)
     spark.stop()
+
+
+def rapport_qualite(spark, stats):
+    """Contrôles sur le Parquet écrit (lecture rapide) -> /datalake/quality.
+
+    - clean_trends_report : un JSON de compteurs (lignes rejetées, doublons, valeurs manquantes...)
+    - coverage_by_month   : nombre de locations et de pays actifs par mois. La collecte s'est élargie
+      en cours de route : comparer des mois entre eux demande de normaliser par ces nombres.
+    """
+    t = spark.read.parquet(dl.CLEAN_TRENDS)
+    controles = t.agg(
+        F.count("*").alias("clean_rows"),
+        F.sum(F.col("start_ts").isNull().cast("int")).alias("null_start_ts"),
+        F.sum((F.col("end_ts") < F.col("start_ts")).cast("int")).alias("end_before_start"),
+        F.sum((F.col("duration_hours") < 0).cast("int")).alias("negative_duration"),
+        F.sum(F.col("location_name").isNull().cast("int")).alias("unknown_location"),
+        F.sum(F.col("country_name").isNull().cast("int")).alias("unknown_country"),
+        F.countDistinct("location").alias("distinct_locations"),
+        F.countDistinct("country").alias("distinct_countries"),
+        F.min("start_ts").cast("string").alias("first_start_ts"),
+        F.max("start_ts").cast("string").alias("last_start_ts"),
+    ).first().asDict()
+
+    rapport = dict(stats, **controles)
+    valides = stats["raw_rows"] - stats["corrupt_rows"] - stats["missing_key_rows"]
+    rapport["duplicates_removed"] = valides - rapport["clean_rows"]
+    rapport["generated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    spark.createDataFrame([rapport]).coalesce(1).write.mode("overwrite").json(dl.quality("clean_trends_report"))
+
+    couverture = (t.groupBy("year", "month")
+                  .agg(F.count("*").alias("rows"),
+                       F.countDistinct("location").alias("active_locations"),
+                       F.countDistinct("country").alias("active_countries"),
+                       F.countDistinct(F.when(~F.col("is_subregion"), F.col("location"))).alias("active_country_feeds"))
+                  .withColumn("rows_per_location", F.round(F.col("rows") / F.col("active_locations"), 1))
+                  .orderBy("year", "month"))
+    couverture.coalesce(1).write.mode("overwrite").parquet(dl.quality("coverage_by_month"))
+
+    print("\n=== Rapport qualité (aussi dans /datalake/quality/clean_trends_report) ===")
+    for cle, valeur in rapport.items():
+        print(f"  {cle:<22} {valeur:,}" if isinstance(valeur, int) else f"  {cle:<22} {valeur}")
+    print("\n=== Couverture par mois (/datalake/quality/coverage_by_month) ===")
+    couverture.show(40, truncate=False)
 
 
 if __name__ == "__main__":
