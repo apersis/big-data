@@ -7,26 +7,47 @@
 #   HDFS            http://localhost:9870
 #   Spark master    http://localhost:8080
 #   Spark UI        http://localhost:4040   (job lancé depuis jupyter ; 4041, 4042 pour les suivants)
+#   Spark History   http://localhost:18080  (jobs terminés)
 #   JupyterLab      http://localhost:8888   (sans token)
 #   Streamlit       http://localhost:8501
 #   Kafka           kafka:9092 depuis les conteneurs, localhost:9094 depuis le PC
 #
 # Réglages (variables d'environnement ou fichier .env) :
-#   SAMPLE_MB=200            init ne télécharge que les 200 premiers Mo du CSV (développement)
-#   SPARK_WORKER_CORES=4     SPARK_WORKER_MEMORY=5g
-#   TRENDS_GEOS=FR,US,...    pays suivis en temps réel
+#   SAMPLE_MB=200                        init ne télécharge que les 200 premiers Mo du CSV (développement)
+#   SPARK_WORKER_CORES=3  SPARK_WORKER_MEMORY=3g   par worker (il y en a deux)
+#   TRENDS_GEOS=FR,US,...                pays suivis en temps réel
 
 x-spark: &spark
   image: google-trends/pyspark:latest
-  build: ./docker
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
   pull_policy: build
   environment: &spark-env
     HDFS_URI: hdfs://namenode:9000
     HDFS_WEB: http://namenode:9870
     KAFKA_BOOTSTRAP: kafka:9092
     DATALAKE: hdfs://namenode:9000/datalake
-  volumes:
+  volumes: &spark-volumes
     - ./:/home/jovyan/work # le dépôt entier, même chemin dans tous les conteneurs
+    - ./conf:/usr/local/spark/conf:ro # configuration Spark commune, modifiable sans reconstruire
+    - spark_events:/opt/spark-events # historique des jobs, lu par spark-history
+
+x-spark-worker: &spark-worker
+  <<: *spark
+  depends_on:
+    spark-master:
+      condition: service_healthy
+  command:
+    - /usr/local/spark/bin/spark-class
+    - org.apache.spark.deploy.worker.Worker
+    - spark://spark-master:7077
+    - --cores
+    - "${SPARK_WORKER_CORES:-3}"
+    - --memory
+    - "${SPARK_WORKER_MEMORY:-3g}"
+    - --work-dir
+    - /tmp/spark-work
 
 services:
   # ------------------------------------------------------------------ stockage distribué
@@ -42,6 +63,12 @@ services:
     environment:
       CLUSTER_NAME: google-trends
     env_file: ./hadoop.env
+    healthcheck: # prêt = sorti du safe mode (avant, toute écriture échoue)
+      test: ["CMD-SHELL", "hdfs dfsadmin -safemode get | grep -q OFF"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
 
   datanode:
     image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
@@ -54,13 +81,22 @@ services:
     environment:
       SERVICE_PRECONDITION: "namenode:9870"
     env_file: ./hadoop.env
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9864/ > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
 
   # ------------------------------------------------------------------ ingestion batch (one-shot)
-  # Télécharge le dataset dans le volume raw_data puis le copie tel quel dans HDFS /datalake/raw.
-  # Idempotent : relancer « docker compose up init » ne retélécharge pas ce qui est déjà là.
+  # Télécharge le dataset dans le volume raw_data, vérifie taille et sha256, puis le copie tel quel
+  # dans HDFS /datalake/raw. Idempotent : « docker compose up init » ne refait que ce qui manque.
   init:
     <<: *spark
-    depends_on: [namenode, datanode]
+    depends_on:
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
     restart: "no"
     environment:
       <<: *spark-env
@@ -79,27 +115,33 @@ services:
       - "8080:8080"
       - "7077:7077"
     command: ["/usr/local/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/json/ > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
 
-  spark-worker:
+  spark-worker-1:
+    <<: *spark-worker
+    hostname: spark-worker-1
+
+  spark-worker-2:
+    <<: *spark-worker
+    hostname: spark-worker-2
+
+  spark-history:
     <<: *spark
-    hostname: spark-worker
-    depends_on: [spark-master]
-    command:
-      - /usr/local/spark/bin/spark-class
-      - org.apache.spark.deploy.worker.Worker
-      - spark://spark-master:7077
-      - --cores
-      - "${SPARK_WORKER_CORES:-4}"
-      - --memory
-      - "${SPARK_WORKER_MEMORY:-5g}"
-      - --work-dir
-      - /tmp/spark-work
+    ports:
+      - "18080:18080"
+    command: ["/usr/local/spark/bin/spark-class", "org.apache.spark.deploy.history.HistoryServer"]
 
   # Driver des jobs batch (spark-submit) et notebooks d'exploration
   jupyter:
     <<: *spark
     hostname: jupyter
-    depends_on: [spark-master, kafka]
+    depends_on:
+      spark-master:
+        condition: service_healthy
     ports:
       - "8888:8888"
       - "4040-4042:4040-4042"
@@ -124,11 +166,19 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_RETENTION_BYTES: 1073741824
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 12
+      start_period: 15s
 
   # Interroge le flux RSS « Trending Now » de Google et publie chaque tendance dans le topic trends_live
   producer:
     <<: *spark
-    depends_on: [kafka]
+    depends_on:
+      kafka:
+        condition: service_healthy
     restart: unless-stopped
     environment:
       <<: *spark-env
@@ -137,17 +187,25 @@ services:
     command: ["python", "-u", "/home/jovyan/work/streaming/producer_trends_rss.py"]
 
   # Spark Structured Streaming : trends_live (Kafka) -> /datalake/stream/trends_live (Parquet, HDFS)
-  # 1 cœur et 1 Go seulement, pour laisser le reste du worker aux jobs batch.
+  # 1 cœur et 1 Go seulement, pour laisser le reste des workers aux jobs batch.
   stream-job:
     <<: *spark
-    depends_on: [spark-master, spark-worker, kafka, namenode]
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
     restart: on-failure
     command:
       - spark-submit
-      - --master
-      - spark://spark-master:7077
       - --conf
       - spark.cores.max=1
+      - --conf
+      - spark.executor.cores=1
+      - --conf
+      - spark.driver.memory=1g
       - --executor-memory
       - 1g
       - /home/jovyan/work/streaming/stream_to_hdfs.py
@@ -155,7 +213,9 @@ services:
   # ------------------------------------------------------------------ restitution
   dashboard:
     <<: *spark
-    depends_on: [namenode]
+    depends_on:
+      namenode:
+        condition: service_healthy
     ports:
       - "8501:8501"
     command:
@@ -171,3 +231,4 @@ volumes:
   hdfs_namenode:
   hdfs_datanode:
   raw_data:
+  spark_events:
