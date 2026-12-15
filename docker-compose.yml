@@ -117,6 +117,10 @@ services:
     ports:
       - "8080:8080"
       - "7077:7077"
+    environment:
+      <<: *spark-env
+      # spark.worker.timeout est lu par le master au démarrage, pas dans spark-defaults
+      SPARK_MASTER_OPTS: "-Dspark.worker.timeout=180"
     command: ["/usr/local/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8080/json/ > /dev/null"]

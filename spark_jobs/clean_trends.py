@@ -50,6 +50,10 @@ SCHEMA_BRUT = T.StructType([
 
 FORMAT_ISO = "yyyy-MM-dd'T'HH:mm:ssX"
 
+# Tâches de l'étape de dédoublonnage et d'écriture : ~4x les cœurs du cluster (2 workers x 2),
+# et au plus 16 fichiers Parquet par mois.
+N_PARTITIONS = 16
+
 
 def normaliser_tendance(col):
     """'"67"' -> '67', '  Iran War ' -> 'iran war'. Même règle côté streaming."""
@@ -100,10 +104,14 @@ def main():
                  .select(F.col("tag").alias("code"), F.col("location").alias("nom")))
     pays = locations.filter(F.col("code").rlike("^[A-Z]{2}$"))
 
+    # Un seul shuffle pour tout le job : la répartition par (year, month, location) sert à la fois au
+    # dédoublonnage (ses clés en font partie, Spark ne remélange pas) et à l'écriture. Répartir aussi
+    # par location évite que les 4 mois énormes de 2026 (3 à 6 M lignes) tombent chacun sur une seule tâche.
     propre = (brut
               .filter(F.col("_corrupt_record").isNull())
               .filter(F.col("trends").isNotNull() & F.col("location").isNotNull())
-              .dropDuplicates(["trends", "location", "episode_id"])
+              .repartition(N_PARTITIONS, "year", "month", "location")
+              .dropDuplicates(["year", "month", "location", "trends", "episode_id"])
               .withColumn("trend", normaliser_tendance(F.col("trends")))
               .withColumn("start_ts", F.to_timestamp("start_time", FORMAT_ISO))
               .withColumn("end_ts", F.to_timestamp("end_time", FORMAT_ISO))
@@ -125,10 +133,10 @@ def main():
                   "year", "month",
               ))
 
-    # Un fichier par mois (plafonné à 2 M lignes), trié par pays puis date : meilleure compression
-    # et les filtres sur country / start_ts sautent des blocs entiers grâce aux statistiques Parquet.
-    (propre.repartition("year", "month")
-     .sortWithinPartitions("country", "start_ts")
+    # Au plus N_PARTITIONS fichiers par mois, triés par pays puis date : meilleure compression, et les
+    # filtres sur country / start_ts sautent des blocs entiers grâce aux statistiques Parquet.
+    (propre
+     .sortWithinPartitions("year", "month", "country", "start_ts")
      .write.mode("overwrite")
      .option("maxRecordsPerFile", 2_000_000)
      .partitionBy("year", "month")
