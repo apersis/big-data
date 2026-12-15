@@ -32,6 +32,9 @@ x-spark: &spark
     - ./:/home/jovyan/work # le dépôt entier, même chemin dans tous les conteneurs
     - ./conf:/usr/local/spark/conf:ro # configuration Spark commune, modifiable sans reconstruire
     - spark_events:/opt/spark-events # historique des jobs, lu par spark-history
+  # l'image de base teste un serveur Jupyter : sans objet ici (jupyter et spark-master ont le leur)
+  healthcheck:
+    disable: true
 
 x-spark-worker: &spark-worker
   <<: *spark
@@ -146,6 +149,11 @@ services:
       - "8888:8888"
       - "4040-4042:4040-4042"
     command: ["start-notebook.sh", "--IdentityProvider.token=", "--ServerApp.disable_check_xsrf=True"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8888/api > /dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
 
   # ------------------------------------------------------------------ temps réel
   kafka:
@@ -227,7 +235,47 @@ services:
       - --server.headless=true
       - --browser.gatherUsageStats=false
 
+  # ------------------------------------------------------------------ monitoring (optionnel)
+  # docker compose --profile monitoring up -d    ->   Grafana http://localhost:3000 (admin / admin)
+  # Charge des conteneurs (API Docker) et du cluster Spark (métriques Prometheus de Spark).
+  # Pas de cAdvisor : il ne voit pas les conteneurs avec le stockage containerd de Docker Desktop.
+  docker-exporter:
+    <<: *spark
+    profiles: [monitoring]
+    user: "0" # lecture du socket Docker
+    volumes:
+      - ./monitoring:/monitoring:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    command: ["python", "-u", "/monitoring/docker_exporter.py"]
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    profiles: [monitoring]
+    depends_on: [docker-exporter]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    profiles: [monitoring]
+    depends_on: [prometheus]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/cluster.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+
 volumes:
+  prometheus_data:
   hdfs_namenode:
   hdfs_datanode:
   raw_data:
