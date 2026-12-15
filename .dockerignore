@@ -1,0 +1,4 @@
+# l'image n'a besoin que de docker/ et conf/ : le reste est monté au lancement
+*
+!docker/
+!conf/
