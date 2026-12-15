@@ -43,7 +43,19 @@ download() {
   fi
   if [[ ! -f "$dest" ]]; then
     log "téléchargement : $name ($((size / 1000000)) Mo)"
-    curl -L --fail --retry 5 --retry-delay 10 -C - -sS -o "$dest.part" "$BASE_URL/$name"
+    # Sur plusieurs Go, la connexion finit souvent par être coupée (ex. curl 92 « HTTP/2 stream
+    # not closed cleanly »), une erreur que --retry ne couvre pas : on reprend nous-mêmes, à
+    # l'octet près (-C -), jusqu'à 20 fois.
+    local essai=1
+    until curl -L --fail --retry 5 --retry-delay 10 --retry-all-errors -C - -sS \
+               -o "$dest.part" "$BASE_URL/$name"; do
+      if (( essai >= 20 )); then
+        echo "téléchargement de $name abandonné après $essai tentatives (relancer init pour reprendre)" >&2
+        exit 1
+      fi
+      log "coupure ($(stat -c %s "$dest.part" 2>/dev/null || echo 0) octets reçus), reprise dans 10 s (tentative $((++essai)))"
+      sleep 10
+    done
     mv "$dest.part" "$dest"
   fi
   local got

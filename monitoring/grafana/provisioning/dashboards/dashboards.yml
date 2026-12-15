@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: google-trends
+    folder: Google Trends
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

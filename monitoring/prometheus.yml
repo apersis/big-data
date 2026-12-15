@@ -1,0 +1,23 @@
+# Profil monitoring : docker compose --profile monitoring up -d
+global:
+  scrape_interval: 10s
+
+scrape_configs:
+  - job_name: docker              # CPU, mémoire, réseau, disque de chaque conteneur (monitoring/docker_exporter.py)
+    static_configs:
+      - targets: ["docker-exporter:9417"]
+
+  - job_name: spark-master
+    metrics_path: /metrics/master/prometheus/
+    static_configs:
+      - targets: ["spark-master:8080"]
+
+  - job_name: spark-workers
+    metrics_path: /metrics/prometheus/
+    static_configs:
+      - targets: ["spark-worker-1:8081", "spark-worker-2:8081"]
+
+  - job_name: spark-driver        # n'existe que pendant un job lancé depuis jupyter
+    metrics_path: /metrics/executors/prometheus/
+    static_configs:
+      - targets: ["jupyter:4040"]
