@@ -6,21 +6,20 @@ Les agrégats comptent par pays (is_subregion = false) pour ne pas compter RU et
 Tables écrites :
     par_pays_mois      tendances par pays et par mois, brutes et normalisées par l'intensité de collecte
     indice_collecte    intensité de collecte des flux pays, mois par mois (sert à la normalisation)
-    top_mondiaux       tendances qui ont touché le plus de pays en une seule vague
+    top_mondiaux       tendances qui ont touché le plus de pays en une seule vague (ponctuelle)
     propagation        par vague : retard d'apparition de chaque pays sur le premier pays de la vague
     heure_jour         heure (UTC) x jour (UTC) x pays x mois de démarrage des tendances
     duree_par_volume   durée des épisodes selon le palier de volume (durées fiables uniquement)
 
-Lancement :
-    docker compose exec jupyter spark-submit --master spark://spark-master:7077 \
-        --conf spark.cores.max=3 --executor-memory 3g work/spark_jobs/aggregations.py
+Lancement (~100 s sur le jeu complet) :
+    docker compose exec jupyter spark-submit work/spark_jobs/aggregations.py
 
 En local, sur un échantillon (même arborescence que /datalake) :
     DATALAKE=file://$PWD/data/sample python spark_jobs/aggregations.py
 
-Les chiffres cités dans les commentaires ont été mesurés sur l'échantillon de développement
-(50 premiers Mo du CSV, 283 594 lignes, triées par tendance : début de l'alphabet seulement), sauf
-mention « jeu complet ». À revérifier sur le jeu complet : spark_jobs/verif_jeu_complet.py.
+Les chiffres cités dans les commentaires sont ceux du jeu complet (29,4 M lignes), mesurés par
+spark_jobs/verif_jeu_complet.py ; l'échantillon de développement de 50 Mo (début de l'alphabet seulement)
+donnait parfois d'autres valeurs, signalées quand la conclusion en dépendait.
 """
 import os
 import sys
@@ -35,11 +34,21 @@ import datalake as dl
 # Propagation : une nouvelle vague commence après ECART_VAGUE_H heures pendant lesquelles la tendance
 # n'était active dans aucun pays. Les vagues vues dans moins de MIN_PAYS_VAGUE pays ne sont pas gardées
 # (pas de propagation à montrer).
-# 24 h, choisi sur l'échantillon de 50 Mo (spark_jobs/verif_jeu_complet.py) : de 6 h à 72 h, le nombre de
-# vagues d'au moins 3 pays reste stable (1 061 à 1 105) ; un seuil plus grand fusionne des vagues
-# (21 vagues de plus de 7 jours à 24 h, 128 à 72 h). 24 h couvre un cycle jour / nuit entre fuseaux.
+# 24 h : couvre un cycle jour / nuit entre fuseaux. Sur le jeu complet (verif_jeu_complet.py), le seuil
+# ne change pas la taille des grands événements : pour les 500 tendances du top, la plus grosse vague a
+# le même nombre de pays à 6, 12, 24 ou 48 h (ratio médian 1,00 ; 12 h ne coupe que 0,4 % du top de plus
+# de 20 %). Ce qu'il change, c'est l'enchaînement des sujets présents en continu : traité par le plafond
+# ci-dessous, pas par le seuil.
 ECART_VAGUE_H = 24
 MIN_PAYS_VAGUE = 3
+
+# Plafond de durée d'une vague : au-delà d'une semaine, ce n'est plus un événement qui se propage mais un
+# sujet présent en continu quelque part (« weather » : une « vague » de 6 680 h dans 121 pays, en tête du
+# classement sans plafond). Ces vagues sont écartées du classement et de la propagation.
+# Jeu complet, seuil 24 h : sans plafond, 39 des 500 vagues principales dépassent 7 jours et « weather »,
+# « weather tomorrow » ouvrent le top ; avec le plafond, le top commence par diogo jota, chuck norris,
+# psg vs inter miami. Un plafond de 30 jours ne suffit pas (38 vagues principales de plus de 7 jours).
+DUREE_MAX_VAGUE_H = 7 * 24
 
 # Normalisation : un mois complet dont l'intensité de collecte est sous la moitié de la normale
 # (interruption) est signalé ; ses valeurs normalisées sont fragiles (on divise par un petit nombre).
@@ -55,11 +64,11 @@ def ecrire(df, table):
 def duree_valide():
     """Durée mesurée et cohérente : fin connue (pas une estimation) et fin >= début.
 
-    Épisodes « fin avant début » : 127 sur le jeu complet (rapport qualité de A), 3 dans l'échantillon
-    de 50 Mo. Ces 3 ont une duration_hours POSITIVE (la source a stocké la valeur absolue de l'écart) et
-    datent de la nuit du 26/10/2025 (passage à l'heure d'hiver) : un filtre duration_hours >= 0 ne les
-    écarterait pas, il faut comparer les timestamps. Non vérifié sur les 127 du jeu complet.
-    Écarter les épisodes non finis (31 % de l'échantillon) favorise les épisodes courts : limite connue.
+    Épisodes « fin avant début » : 127 sur le jeu complet, tous avec une duration_hours POSITIVE (la
+    source a stocké la valeur absolue de l'écart), tous sur les deux nuits de passage à l'heure d'hiver
+    (76 le 26/10/2025, 51 le 25/10/2026) : un filtre duration_hours >= 0 ne les écarterait pas, il faut
+    comparer les timestamps.
+    Écarter les épisodes non finis (19,7 % du jeu complet) favorise les épisodes courts : limite connue.
     """
     return (~F.col("duration_is_estimate")
             & F.col("end_ts").isNotNull()
@@ -75,9 +84,10 @@ def gold_indice_collecte(t, couverture):
     rapporté à la médiane des mois complets. La médiane n'est pas tirée par les mois anormaux.
 
     Pourquoi pas directement coverage_by_month.rows_per_location : elle mélange pays et sous-régions,
-    alors que par_pays_mois ne compte que les flux pays. Sur l'échantillon de 50 Mo, le pic de
-    juillet-octobre 2026 (indice global 4 à 6,7) vient des sous-régions : l'indice des flux pays reste
-    entre 1,0 et 1,25. Diviser par l'indice global y aurait faussement écrasé ces mois.
+    alors que par_pays_mois ne compte que les flux pays. Sur le jeu complet, le pic de juillet-octobre
+    2026 (indice toutes locations 4,9 à 10,3) vient des sous-régions : l'indice des flux pays reste entre
+    1,02 et 1,29. Diviser par l'indice global y aurait faussement écrasé ces mois. Mois interrompus :
+    sept. 2025 (0,29) et janv. 2026 (0,15).
     """
     lignes_pays = t.groupBy("year", "month").agg(F.count("*").alias("rows_country_feeds"))
     c = (couverture.select("year", "month", "rows_per_location", "active_country_feeds")
@@ -134,7 +144,8 @@ def vagues(t, ecart_h=ECART_VAGUE_H):
       - un épisode ouvre une nouvelle vague s'il démarre plus de ecart_h heures après la fin la plus
         tardive des épisodes précédents (= personne n'en parlait depuis ecart_h heures) ;
       - numéro de vague = somme cumulée de ces débuts de vague.
-    Limite : un sujet présent en continu quelque part forme une seule longue vague (wave_span_h).
+    Un sujet présent en continu quelque part forme une seule longue vague (wave_span_h) : le classement
+    et la propagation l'écartent (DUREE_MAX_VAGUE_H).
     """
     fin_estimee = F.timestamp_seconds(F.col("start_ts").cast("long")
                                       + F.coalesce(F.col("duration_hours"), F.lit(0.0)) * 3600)
@@ -166,14 +177,21 @@ def vagues(t, ecart_h=ECART_VAGUE_H):
             .drop("fin_pays"))
 
 
-def gold_top_mondiaux(t, v, n=500):
+def ponctuelles(v, plafond=DUREE_MAX_VAGUE_H):
+    """Vagues d'au plus `plafond` heures : des événements, pas des sujets présents en continu."""
+    return v.filter(F.col("wave_span_h") <= plafond)
+
+
+def gold_top_mondiaux(t, v, n=500, plafond=DUREE_MAX_VAGUE_H):
     """Les sujets réellement mondiaux : ceux qui ont touché le plus de pays EN UNE SEULE VAGUE.
 
     n_countries (pays distincts sur les deux ans) favorise les sujets récurrents, qui accumulent des
     pays d'une vague à l'autre sans jamais être mondiaux au même moment. Le tri se fait donc sur
-    n_countries_max_wave (pays de la plus grosse vague), puis sur n_countries.
+    n_countries_max_wave (pays de la plus grosse vague ponctuelle), puis sur n_countries.
+    Une tendance qui n'a que des vagues plus longues que le plafond (sujet continu) n'est pas classée.
     """
-    plus_grosse = v.groupBy("trend").agg(F.max("wave_n_countries").alias("n_countries_max_wave"))
+    plus_grosse = (ponctuelles(v, plafond).groupBy("trend")
+                   .agg(F.max("wave_n_countries").alias("n_countries_max_wave")))
     return (t.groupBy("trend")
             .agg(F.countDistinct("country").alias("n_countries"),
                  F.min("start_ts").alias("first_seen"),
@@ -185,10 +203,12 @@ def gold_top_mondiaux(t, v, n=500):
             .limit(n))
 
 
-def gold_propagation(v, top, min_pays=MIN_PAYS_VAGUE):
+def gold_propagation(v, top, min_pays=MIN_PAYS_VAGUE, plafond=DUREE_MAX_VAGUE_H):
     """Pour chaque tendance du top (donc choisie sur la taille de sa plus grosse vague) et chacune de
-    ses vagues d'au moins min_pays pays : retard de chaque pays sur le premier pays DE LA VAGUE."""
-    vagues_top = (v.join(F.broadcast(top.select("trend")), "trend")
+    ses vagues ponctuelles d'au moins min_pays pays : retard de chaque pays sur le premier pays DE LA
+    VAGUE. Les vagues plus longues que le plafond sont écartées : leurs « retards » mesureraient l'ordre
+    d'entrée dans un sujet continu, pas une propagation."""
+    vagues_top = (ponctuelles(v, plafond).join(F.broadcast(top.select("trend")), "trend")
                   .filter(F.col("wave_n_countries") >= min_pays))
     # Vague principale : celle qui touche le plus de pays (la plus ancienne en cas d'égalité)
     taille = F.struct(F.col("wave_n_countries"), -F.col("wave_id"))
@@ -205,8 +225,8 @@ def gold_heure_jour(t):
     par mois (pour le filtre de période du dashboard).
 
     Le jour est recalculé depuis start_ts : la colonne weekday de la source est le jour de collecte
-    (sur l'échantillon de 50 Mo : différente du jour UTC du début dans 57 % des lignes, et alors
-    toujours le lendemain). La croiser avec l'heure de début mélangerait deux horloges.
+    (jeu complet : différente du jour UTC du début dans 66,6 % des lignes, et alors toujours le
+    lendemain). La croiser avec l'heure de début mélangerait deux horloges.
     Table en comptes (additifs) : le dashboard en tire des parts après filtrage pays / période.
     """
     return (t.withColumn("hour_utc", F.hour("start_ts"))

@@ -296,6 +296,7 @@ with onglets[1]:
         st.subheader("Les sujets qui ont touché le plus de pays en une seule vague")
         st.caption("Classement sur la plus grosse vague, pas sur les pays cumulés en deux ans : un sujet "
                    "récurrent accumule des pays d'une vague à l'autre sans être mondial au même moment. "
+                   "Les vagues de plus de 7 jours (sujets présents en continu) ne comptent pas. "
                    "Calculé sur les deux ans et tous les pays : les filtres ne s'appliquent pas à cet onglet.")
         st.altair_chart(
             barres(df.head(30), "n_countries_max_wave:Q", "trend:N", "Pays touchés dans la plus grosse vague",
@@ -311,7 +312,8 @@ with onglets[2]:
     if not absente(df, AGG, ["wave_id", "wave_start", "is_main_wave"]):
         st.caption("Une **vague** regroupe les apparitions d'une tendance sans interruption de plus de 24 h "
                    "dans le monde. Le retard est mesuré depuis le premier pays **de la vague** : un sujet "
-                   "récurrent a plusieurs vagues. Période : début de vague dans la période choisie.")
+                   "récurrent a plusieurs vagues. Les vagues de plus de 7 jours (sujets présents en continu, "
+                   "comme « weather ») sont écartées. Période : début de vague dans la période choisie.")
         v = dans_periode(df, "wave_start")
         ordre = list(gold("top_mondiaux").get("trend", pd.Series(dtype=str)))
         tendances = sorted(v["trend"].unique(), key=lambda t: ordre.index(t) if t in ordre else len(ordre))
@@ -337,9 +339,6 @@ with onglets[2]:
             c1.metric("Pays touchés", int(info["wave_n_countries"]))
             c2.metric("Premier pays", nom(info["country"]))
             c3.metric("Durée de la vague", f"{info['wave_span_h']:.0f} h")
-            if info["wave_span_h"] > 7 * 24:
-                st.info("Vague de plus d'une semaine : sujet présent en continu quelque part, "
-                        "les retards mesurent surtout l'ordre d'entrée dans la conversation.")
 
             p = dans_pays(p).assign(pays=lambda d: d["country"].map(nom))
             if PAYS:
@@ -426,7 +425,7 @@ with onglets[5]:
             c2.metric("Déjà vues dans l'archive du même pays",
                       f"{df.loc[calcule, 'deja_vu_pays'].astype(bool).mean():.0%}" if calcule.any() else "—")
             c3.metric("Inconnues de toute l'archive",
-                      int((df.loc[calcule, "pays_archive"] == 0).sum()))
+                      int((df.loc[calcule, "pays_archive"] == 0).sum()) if calcule.any() else "—")
             if (~calcule).any():
                 st.caption(f"{int((~calcule).sum())} tendance(s) arrivée(s) après le dernier calcul de "
                            f"live_vs_archive : relancer `{LVA}`.")
