@@ -10,6 +10,7 @@ Toute modification ici se décide à trois : les autres parties du projet en dé
     /datalake/clean/locations/              Parquet                                      (clean_trends.py)
     /datalake/stream/trends_live/           Parquet alimenté en continu depuis Kafka     (stream_to_hdfs.py)
     /datalake/gold/<table>/                 agrégats pour le dashboard, petits fichiers  (aggregations.py)
+    /datalake/quality/<table>/              rapport qualité et couverture par mois       (clean_trends.py)
     /datalake/checkpoints/<job>/            checkpoints Spark Streaming
 """
 import os
@@ -27,6 +28,7 @@ STREAM_TRENDS = f"{DATALAKE}/stream/trends_live"
 CHECKPOINTS = f"{DATALAKE}/checkpoints"
 
 GOLD = f"{DATALAKE}/gold"
+QUALITY = f"{DATALAKE}/quality"
 
 KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
 TOPIC_LIVE = "trends_live"
@@ -38,6 +40,10 @@ COLONNES_COMMUNES = ["trend", "location", "country", "start_ts", "search_volume_
 
 def gold(table):
     return f"{GOLD}/{table}"
+
+
+def quality(table):
+    return f"{QUALITY}/{table}"
 
 
 def session(nom):

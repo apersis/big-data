@@ -1,6 +1,5 @@
-# les scripts s'exécutent dans des conteneurs Linux : fins de ligne LF même sous Windows
-*.sh   text eol=lf
-*.py   text eol=lf
-*.yml  text eol=lf
-*.env  text eol=lf
-Dockerfile text eol=lf
+# Tout s'exécute dans des conteneurs Linux : fins de ligne LF même sous Windows
+# (un CRLF casse les scripts bash et ajoute un \r aux valeurs de conf/spark-defaults.conf).
+* text=auto eol=lf
+*.pdf binary
+*.png binary
