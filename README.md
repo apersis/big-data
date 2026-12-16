@@ -126,7 +126,8 @@ docker compose exec jupyter spark-submit --master spark://spark-master:7077 \
 ```
 
 **`/datalake/gold/<table>`** — un fichier Parquet par table, lu par le dashboard :
-`par_pays_mois`, `top_mondiaux`, `propagation`, `heure_jour`, `duree_par_volume`.
+`par_pays_mois`, `indice_collecte`, `top_mondiaux`, `propagation`, `heure_jour`, `duree_par_volume`
+(colonnes et choix de calcul : section « Partie C » plus bas).
 
 **`/datalake/raw/google_trends_archive/_manifest.json`** : source, révision, licence, date d'ingestion,
 taille et sha256 de chaque fichier.
@@ -198,3 +199,102 @@ la pression disque, la VM Docker se figeait plus de 60 s. Le master déclarait a
 et un étage entier était recalculé. Les deux corrections : un seul shuffle (dédoublonnage et écriture
 partitionnés sur `year, month, location`), et des délais de détection allongés (`spark.worker.timeout 180`).
 Les deux runs sont consultables dans le History Server.
+
+## Partie C : analyse et dashboard
+
+### Tables gold (`spark_jobs/aggregations.py`)
+
+Toutes au niveau pays (`is_subregion = false`).
+
+| Table | Une ligne = | Colonnes principales |
+|---|---|---|
+| `par_pays_mois` | pays × mois | `n_trends` (brut), `n_trends_norm`, `part_mois`, `indice_collecte`, `mois_partiel`, `collecte_faible`, `median_duration_h` |
+| `indice_collecte` | mois | `rows_per_country_feed`, `indice_collecte` (1 = normal), `rows_per_location` (rappel de `coverage_by_month`) |
+| `top_mondiaux` | tendance (500) | `n_countries_max_wave` (pays de la plus grosse vague, clé de tri), `n_countries` (pays cumulés sur 2 ans) |
+| `propagation` | tendance × vague × pays | `wave_id`, `wave_start`, `wave_n_countries`, `wave_span_h`, `is_main_wave`, `first_seen`, `lag_hours`, `rank` |
+| `heure_jour` | pays × mois × jour × heure (UTC) | `count` (le dashboard en tire des parts) |
+| `duree_par_volume` | palier de volume | `n`, quartiles et moyenne de la durée |
+
+### Choix de calcul
+
+Les chiffres ci-dessous ont été mesurés sur **l'échantillon de développement de 50 Mo** (283 594 lignes,
+triées par tendance : début de l'alphabet seulement), sauf mention « jeu complet ». Ils justifient les choix,
+mais restent à revérifier sur le jeu complet (liste plus bas).
+
+- **Normalisation de `par_pays_mois`** : l'intensité de collecte est mesurée sur les **flux pays**
+  (lignes pays du mois / `active_country_feeds` de `coverage_by_month`), rapportée à la médiane des mois complets.
+  `rows_per_location` mélange pays et sous-régions. Sur l'échantillon, le pic de juillet-octobre 2026 (indice
+  toutes locations 4 à 6,7) vient des sous-régions : l'indice des flux pays reste entre 1,0 et 1,25.
+  `n_trends_norm = n_trends / indice_collecte` suppose les comptes proportionnels à l'intensité de collecte
+  (approximation) ; `part_mois` ne dépend pas de la collecte. `collecte_faible` signale les mois complets
+  interrompus (indice < 0,5 : sept. 2025 et janv. 2026 sur l'échantillon).
+- **Vagues** : les épisodes d'une tendance (tous pays) sont découpés en vagues ; une nouvelle vague commence
+  après 24 h sans que la tendance soit active nulle part (fin d'épisode, ou début + durée estimée s'il n'était
+  pas fini). Le seuil de 24 h a été choisi sur l'échantillon : de 6 h à 72 h, le nombre de vagues d'au moins
+  3 pays reste stable (1 061 à 1 105), mais les vagues de plus de 7 jours passent de 21 (24 h) à 128 (72 h).
+- **Propagation** : retard mesuré depuis le premier pays de la vague ; vagues de moins de 3 pays écartées.
+  Sur l'échantillon, retard médian 10,2 h et p90 96,7 h, contre 104,8 h et 11 472 h avec l'ancien calcul
+  (première apparition sur deux ans).
+- **`top_mondiaux`** : classé sur le nombre de pays de la plus grosse vague, et c'est ce top qui choisit les
+  tendances de `propagation`. Le nombre de pays cumulés sur deux ans favorise les sujets récurrents.
+- **Durées** : seulement les épisodes à fin connue et `end_ts >= start_ts`. Le jeu complet compte 127 épisodes
+  « fin avant début » (rapport qualité, partie A) ; l'échantillon en contient 3, tous avec une `duration_hours`
+  positive (valeur absolue de l'écart) et datés de la nuit du 26/10/2025 (passage à l'heure d'hiver). Un filtre
+  sur la durée ne les écarte donc pas. Les épisodes non finis (31 % de l'échantillon) sont exclus : biais vers
+  les épisodes courts.
+- **Heure × jour** : le jour est recalculé depuis `start_ts` en UTC. La colonne `weekday` de la source est le
+  jour de collecte : sur l'échantillon, elle diffère du jour UTC du début dans 57 % des lignes, et c'est alors
+  toujours le lendemain.
+
+### Dashboard (`dashboard/app.py`)
+
+Filtres période et pays (barre latérale), cartes par pays (activité, retard de propagation), heatmap
+heure × jour en parts (calculées après filtrage : les 168 cases somment à 100 %), onglet « En direct » avec
+`live_vs_archive` et `trends_windows`. Le dashboard ne ré-agrège que des sommes ; les médianes et les nombres
+de tendances distinctes ne s'additionnent pas d'un mois à l'autre. Le fond de carte (`dashboard/world-110m.json`,
+Natural Earth, domaine public) est versionné : la démo marche sans internet.
+
+### À revérifier sur le jeu complet
+
+Après `clean_trends.py` sur le jeu complet, depuis la racine du dépôt :
+
+```bash
+docker compose exec jupyter spark-submit work/spark_jobs/aggregations.py
+```
+
+```bash
+docker compose exec jupyter spark-submit work/spark_jobs/verif_jeu_complet.py
+```
+
+`verif_jeu_complet.py` est en lecture seule ; il imprime, dans l'ordre :
+
+1. les 127 épisodes « fin avant début » : durée positive égale à la valeur absolue de l'écart ? concentrés sur
+   la nuit du 26/10/2025 ? (échantillon : 3 sur 3, oui) ;
+2. la part des lignes où `weekday` n'est pas le jour UTC du début, et si c'est toujours le lendemain
+   (échantillon : 57,1 %, toujours le lendemain) ;
+3. la part d'épisodes non finis (échantillon : 31 %) ;
+4. l'indice toutes locations et l'indice flux pays, mois par mois : le pic de juillet-octobre 2026 reste-t-il
+   absent des flux pays ? les mois `collecte_faible` sont-ils bien sept. 2025 et janv. 2026 ?
+5. la sensibilité des vagues au seuil (6 à 72 h) et le retard médian / p90 comparé à l'ancien calcul : 24 h
+   reste-t-il un bon compromis ?
+
+Si un résultat diffère, corriger les commentaires d'`aggregations.py` et cette section. Puis, dans le dashboard
+(http://localhost:8501) : l'avertissement « collecte interrompue » de l'onglet Activité, l'expander « Pourquoi
+normaliser ? » et le nombre de vagues de plus d'une semaine dans l'onglet Propagation.
+
+### Développer en local, sans Docker
+
+La variable `DATALAKE` choisit la source pour tous les scripts : un dossier local de même arborescence
+que `/datalake` remplace HDFS. Avec Python 3.11, `pyspark==3.5.0`, Java 17, `pandas`, `pyarrow`,
+`streamlit==1.68.0` et `altair` (`hdfs` seulement pour le mode HDFS) :
+
+```bash
+export DATALAKE=file://$PWD/data/sample      # data/sample/raw/google_trends_archive/... : échantillon du CSV
+python spark_jobs/clean_trends.py            # A, inchangé
+python spark_jobs/aggregations.py            # C
+python spark_jobs/test_aggregations.py       # cas construits à la main (vagues, top, durées, normalisation, jours)
+python spark_jobs/verif_jeu_complet.py       # chiffres de cette section
+python spark_jobs/demo_live_local.py         # flux live SYNTHÉTIQUE (refuse de tourner sur HDFS)
+python streaming/live_vs_archive.py          # B, inchangé
+streamlit run dashboard/app.py
+```
