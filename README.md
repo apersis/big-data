@@ -148,11 +148,14 @@ le début (gardés tels quels, à filtrer pour les calculs de durée), 1 348 loc
 |---|---|---|
 | déc. 2024 → juin 2026 | 400 à 630 | régime normal |
 | sept. 2025, janv. 2026 | 134, 76 | interruptions de la collecte |
-| juil. → oct. 2026 | 2 400 à 5 000 | collecte beaucoup plus fréquente (et 1 139 locations seulement en août-sept.) |
+| juil. → oct. 2026 | 2 400 à 5 000 | collecte beaucoup plus fréquente **des sous-régions** (et 1 139 locations seulement en août-sept.) ; les flux pays restent normaux |
 | nov. 2024, nov. 2026 | | mois partiels |
 
-Pour comparer des périodes : rapporter les comptes à `coverage_by_month.rows_per_location`, ou travailler
-en parts (part d'une tendance dans le mois) plutôt qu'en volumes bruts.
+Sur le jeu complet, l'intensité de collecte des seuls flux pays (lignes pays / pays actifs, 1 = médiane
+des mois complets) reste entre 1,02 et 1,29 de juillet à octobre 2026, contre 4,9 à 10,3 toutes locations
+confondues : le pic vient des sous-régions. Elle tombe à 0,29 en sept. 2025 et 0,15 en janv. 2026.
+Pour comparer des périodes : rapporter les comptes à l'intensité de collecte du même niveau (pays ou
+sous-régions ; `gold/indice_collecte` pour les pays), ou travailler en parts plutôt qu'en volumes bruts.
 
 ## Répartition
 
