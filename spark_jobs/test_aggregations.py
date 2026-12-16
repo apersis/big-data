@@ -1,6 +1,8 @@
 """Tests de aggregations.py sur des cas construits à la main, dont on connaît la réponse.
 
     python spark_jobs/test_aggregations.py          (Spark local, aucune donnée nécessaire)
+    docker compose exec jupyter spark-submit --master "local[2]" work/spark_jobs/test_aggregations.py
+    (dans le conteneur, python seul ne trouve pas pyspark : passer par spark-submit)
 
 Ne lit ni n'écrit rien dans le data lake : chaque test fabrique un petit DataFrame au schéma de
 /datalake/clean/trends (colonnes utiles seulement).
@@ -88,6 +90,28 @@ def test_top_mondiaux(spark):
     print("ok top_mondiaux (plus grosse vague)")
 
 
+def test_sujet_continu(spark):
+    """« weather » : actif sans interruption pendant 20 jours dans 5 pays, une seule vague de 480 h.
+    Ce n'est pas une propagation : hors du classement et de la propagation, malgré ses 5 pays."""
+    lignes = []
+    pays = ["FR", "DE", "ES", "IT", "PT"]
+    for j in range(40):                                   # 2 épisodes par jour (00-13 h, 12-23 h), 20 jours
+        jour = f"2025-03-{1 + j // 2:02d}"
+        debut, fin = ("00", "13") if j % 2 == 0 else ("12", "23")
+        lignes.append(("weather", pays[j % 5], f"{jour} {debut}:00:00", f"{jour} {fin}:00:00", None, False, 100))
+    for p in ("US", "JP", "BR"):                          # événement : 3 pays en 2 h
+        lignes.append(("eclipse", p, "2025-04-08 18:00:00", "2025-04-08 20:00:00", 2.0, False, 100))
+    t = tendances(spark, lignes)
+    v = ag.vagues(t)
+    assert v.filter("trend = 'weather'").select("wave_id").distinct().count() == 1, "une seule longue vague"
+    assert v.filter("trend = 'weather'").first().wave_span_h > ag.DUREE_MAX_VAGUE_H
+    top = ag.gold_top_mondiaux(t, v)
+    assert [r.trend for r in top.collect()] == ["eclipse"], "sujet continu hors du classement"
+    tous = t.select("trend").distinct()                   # même s'il était passé dans le top
+    assert {r.trend for r in ag.gold_propagation(v, tous).collect()} == {"eclipse"}
+    print("ok sujet continu écarté")
+
+
 def test_duree_par_volume(spark):
     t = tendances(spark, [
         ("a", "FR", "2025-01-01 10:00:00", "2025-01-01 12:00:00", 2.0, False, 100),    # gardé
@@ -148,6 +172,7 @@ if __name__ == "__main__":
     spark.sparkContext.setLogLevel("ERROR")
     test_propagation(spark)
     test_top_mondiaux(spark)
+    test_sujet_continu(spark)
     test_duree_par_volume(spark)
     test_normalisation(spark)
     test_heure_jour(spark)

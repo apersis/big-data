@@ -1,8 +1,7 @@
-"""Partie C : revérifie sur le jeu complet les chiffres mesurés sur l'échantillon de 50 Mo.
+"""Partie C : mesure sur le data lake les chiffres qui fondent les choix de aggregations.py.
 
-Les choix de aggregations.py s'appuient sur des mesures faites sur l'échantillon de développement
-(50 premiers Mo du CSV : début de l'alphabet seulement). Ce script les recalcule sur les données du
-data lake, en lecture seule (rien n'est écrit). Valeurs de l'échantillon : README, section « Partie C ».
+Lecture seule (rien n'est écrit), ~2 min sur le jeu complet. Les valeurs attendues sur le jeu complet
+sont dans le README, section « Partie C », et dans les commentaires d'aggregations.py.
 
     docker compose exec jupyter spark-submit work/spark_jobs/verif_jeu_complet.py
     (en local : DATALAKE=file://$PWD/data/sample python spark_jobs/verif_jeu_complet.py)
@@ -62,21 +61,41 @@ def main():
                    F.round("indice_collecte", 2).alias("indice_pays"), "mois_partiel", "collecte_faible")
      .orderBy("year", "month").show(40))
 
-    titre("5. Vagues : sensibilité au seuil (500 tendances du top, classées sur la plus grosse vague)")
-    top = ag.gold_top_mondiaux(t, ag.vagues(t)).select("trend").cache()
+    titre("5. Vagues : effet du seuil et du plafond de durée (500 tendances du top)")
+    par_seuil = {seuil: ag.vagues(t, seuil).cache() for seuil in SEUILS_VAGUE_H}
+    plus_grosse = lambda v: (ag.ponctuelles(v).select("trend", "wave_id", "wave_n_countries").distinct()
+                             .groupBy("trend").agg(F.max("wave_n_countries").alias("p")))
+    top = (ag.gold_top_mondiaux(t, par_seuil[ag.ECART_VAGUE_H]).select("trend")
+           .join(plus_grosse(par_seuil[ag.ECART_VAGUE_H]), "trend").cache())
+    print(f"(a) le seuil coupe-t-il les grands événements ? taille de la plus grosse vague comparée à "
+          f"{ag.ECART_VAGUE_H} h", flush=True)
     for seuil in SEUILS_VAGUE_H:
-        v = ag.vagues(t, seuil).join(F.broadcast(top), "trend")
-        par_vague = v.select("trend", "wave_id", "wave_n_countries", "wave_span_h").distinct()
-        r = par_vague.agg(F.sum((F.col("wave_n_countries") >= ag.MIN_PAYS_VAGUE).cast("int")).alias("n"),
-                          F.sum(((F.col("wave_n_countries") >= ag.MIN_PAYS_VAGUE)
-                                 & (F.col("wave_span_h") > 24 * 7)).cast("int")).alias("longues")).first()
-        q = (v.filter(F.col("wave_n_countries") >= ag.MIN_PAYS_VAGUE)
+        r = (top.join(plus_grosse(par_seuil[seuil]).withColumnRenamed("p", "ps"), "trend", "left")
+             .fillna(0, ["ps"])
+             .agg(F.avg((F.col("ps") < 0.8 * F.col("p")).cast("int")).alias("coupe"),
+                  F.expr("percentile(ps / p, 0.5)").alias("ratio")).first())
+        print(f"    seuil {seuil:>2} h : ratio médian {r.ratio:.2f}, {r.coupe:.1%} du top perd plus de 20 % "
+              f"de ses pays", flush=True)
+
+    print(f"(b) vagues de plus de 7 jours, avec et sans le plafond de {ag.DUREE_MAX_VAGUE_H} h", flush=True)
+    for seuil in SEUILS_VAGUE_H:
+        v = par_seuil[seuil].join(F.broadcast(top.select("trend")), "trend")
+        par_vague = (v.filter(F.col("wave_n_countries") >= ag.MIN_PAYS_VAGUE)
+                     .select("trend", "wave_id", "wave_span_h").distinct())
+        longues = par_vague.filter(F.col("wave_span_h") > 24 * 7).count()
+        q = (ag.gold_propagation(par_seuil[seuil], top)
              .agg(F.expr("percentile(lag_hours, array(0.5, 0.9))")).first()[0])
-        print(f"seuil {seuil:>2} h : {r['n']} vagues d'au moins {ag.MIN_PAYS_VAGUE} pays, dont {r['longues']} "
-              f"de plus de 7 jours ; retard médian {q[0]:.1f} h, p90 {q[1]:.1f} h", flush=True)
+        print(f"    seuil {seuil:>2} h : {par_vague.count()} vagues d'au moins {ag.MIN_PAYS_VAGUE} pays, dont "
+              f"{longues} de plus de 7 jours (écartées) ; retard médian {q[0]:.1f} h, p90 {q[1]:.1f} h "
+              f"sur les vagues gardées", flush=True)
+    sans = (ag.gold_top_mondiaux(t, par_seuil[ag.ECART_VAGUE_H], plafond=float("inf"))
+            .limit(5).select("trend").collect())
+    avec = ag.gold_top_mondiaux(t, par_seuil[ag.ECART_VAGUE_H]).limit(5).select("trend").collect()
+    print(f"    top 5 sans plafond : {[r.trend for r in sans]}", flush=True)
+    print(f"    top 5 avec plafond : {[r.trend for r in avec]}", flush=True)
 
     # Ancien calcul : retard depuis la toute première apparition sur deux ans, mêmes tendances
-    premiere = (t.join(F.broadcast(top), "trend").groupBy("trend", "country")
+    premiere = (t.join(F.broadcast(top.select("trend")), "trend").groupBy("trend", "country")
                 .agg(F.min("start_ts").cast("long").alias("s")))
     ancien = premiere.withColumn("lag", (F.col("s") - F.min("s").over(Window.partitionBy("trend"))) / 3600)
     q = ancien.agg(F.expr("percentile(lag, array(0.5, 0.9))")).first()[0]
