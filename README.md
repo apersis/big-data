@@ -106,6 +106,25 @@ Définis dans [spark_jobs/datalake.py](spark_jobs/datalake.py) — à modifier e
 **`/datalake/stream/trends_live`** (Parquet) — mêmes colonnes communes que l'archive :
 `trend, location, country, start_ts, search_volume_lower, source="live"` (+ `trend_raw, fetched_ts, kafka_ts`).
 
+**`/datalake/stream/trends_windows`** (Parquet) — fenêtres de 15 min, une ligne par (fenêtre, tendance) :
+`window_start, window_end, trend, n_countries, countries ("FR,US"), max_volume`.
+Une fenêtre est écrite une fois terminée : premières lignes ~20-25 min après le démarrage.
+
+**`/datalake/gold/live_vs_archive`** (Parquet, `streaming/live_vs_archive.py`) — « déjà vu dans l'archive ? » :
+`trend, country, live_start, live_volume, deja_vu_pays, episodes_pays, first_seen, last_seen, pays_archive`.
+
+### Partie B en pratique
+
+```bash
+docker compose logs -f producer stream-job                 # le producteur et le streaming tournent dès le up
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+    --bootstrap-server kafka:9092 --topic trends_live --from-beginning   # voir les messages Kafka
+
+# après la partie A (il faut /datalake/clean/trends) :
+docker compose exec jupyter spark-submit --master spark://spark-master:7077 \
+    --conf spark.cores.max=2 --executor-memory 2g work/streaming/live_vs_archive.py
+```
+
 **`/datalake/gold/<table>`** — un fichier Parquet par table, lu par le dashboard :
 `par_pays_mois`, `top_mondiaux`, `propagation`, `heure_jour`, `duree_par_volume`.
 
@@ -149,7 +168,7 @@ docker-compose.yml   hadoop.env   docker/Dockerfile
 conf/                spark-defaults.conf, log4j2.properties, metrics.properties (partagés par tous les conteneurs Spark)
 ingestion/           init.sh (téléchargement + HDFS), upload_hdfs.py
 spark_jobs/          datalake.py (contrat), clean_trends.py (A), aggregations.py (C)
-streaming/           producer_trends_rss.py, stream_to_hdfs.py (B)
+streaming/           producer_trends_rss.py, stream_to_hdfs.py, live_vs_archive.py (B)
 dashboard/           app.py (C)
 monitoring/          prometheus.yml, docker_exporter.py, grafana/ (provisioning + build_dashboard.py)
 notebooks/           exploration (JupyterLab)
